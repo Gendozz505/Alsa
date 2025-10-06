@@ -71,6 +71,13 @@ void AlsaAudio::playBuffer(T *buffer, size_t frames, unsigned int sampleRate,
     spdlog::warn("Short write: {} frames instead of {}", written, frames);
     // This is often not critical, just log it
   }
+
+  // Wait for the audio to actually play (timing control)
+  // Calculate how long this chunk should take to play
+  long microseconds = (frames * 1000000L) / sampleRate;
+  if (microseconds > 0) {
+    usleep(microseconds);
+  }
 }
 
 // Check if format is supported
@@ -135,6 +142,15 @@ void AlsaAudio::configure(unsigned int sampleRate, snd_pcm_format_t format,
   // if (currentRate_ != 0) {
   //     snd_pcm_drop(handle_);
   // }
+}
+
+void AlsaAudio::drain() {
+  if (handle_) {
+    int err = snd_pcm_drain(handle_);
+    if (err < 0) {
+      spdlog::warn("Drain failed: {}", snd_strerror(err));
+    }
+  }
 }
 
 // Explicit template instantiations

@@ -4,6 +4,10 @@
 #include <iostream>
 #include <stdexcept>
 #include <vector>
+#include <chrono>
+#include <thread>
+#include <cstring>
+#include <alsa/asoundlib.h>
 
 WavPlayer::WavPlayer(const std::string &filename, const std::string &device)
     : filename_(filename), audio_(std::make_unique<AlsaAudio>(device)),
@@ -158,43 +162,82 @@ void WavPlayer::play(size_t chunkSize) {
   size_t framesLeft = totalFrames_;
   size_t totalFramesPlayed = 0;
 
-  spdlog::info("Starting playback: {} frames, {} Hz, {} bits, {} channels",
-               totalFrames_, sampleRate_, bytesPerSample_ * 8, channels_);
+  spdlog::info("Starting continuous playback: {} frames, {} Hz, {} bits, {} channels",
+               totalFrames_, sampleRate_, bitsPerSample_, channels_);
 
   try {
-    while (framesLeft > 0 && !shouldStop_) {
-      size_t framesToRead = std::min(chunkSize, framesLeft);
-      size_t bytesToRead = framesToRead * bytesPerSample_ * channels_;
-
-      file_->read(buffer.data(), bytesToRead);
-      if (file_->gcount() != static_cast<std::streamsize>(bytesToRead)) {
-        throw std::runtime_error("Failed to read WAV data: expected " +
-                                 std::to_string(bytesToRead) + " bytes, got " +
-                                 std::to_string(file_->gcount()));
+    // Pre-load entire WAV file into memory for continuous feeding
+    std::vector<char> fullBuffer(totalFrames_ * bytesPerSample_ * channels_);
+    file_->read(fullBuffer.data(), fullBuffer.size());
+    if (file_->gcount() != static_cast<std::streamsize>(fullBuffer.size())) {
+      throw std::runtime_error("Failed to read entire WAV file: expected " +
+                               std::to_string(fullBuffer.size()) + " bytes, got " +
+                               std::to_string(file_->gcount()));
+    }
+    
+    // Calculate total playback time
+    auto startTime = std::chrono::high_resolution_clock::now();
+    unsigned long totalTimeUs = (static_cast<unsigned long>(totalFrames_) * 1000000UL) / sampleRate_;
+    
+    size_t bufferOffset = 0;
+    
+    // Continuous feeding loop - check if ALSA needs more data
+    while (totalFramesPlayed < totalFrames_ && !shouldStop_) {
+      // Check if we've reached the expected playback time
+      auto currentTime = std::chrono::high_resolution_clock::now();
+      auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(currentTime - startTime).count();
+      
+      if (elapsedUs >= totalTimeUs) {
+        spdlog::info("Playback time completed");
+        break;
       }
-
-      // Play chunk based on format
-      if (format_ == SND_PCM_FORMAT_S8) {
-        audio_->playBuffer(reinterpret_cast<int8_t *>(buffer.data()),
-                           framesToRead, sampleRate_, format_, channels_);
-      } else if (format_ == SND_PCM_FORMAT_S16_LE) {
-        audio_->playBuffer(reinterpret_cast<int16_t *>(buffer.data()),
-                           framesToRead, sampleRate_, format_, channels_);
-      } else if (format_ == SND_PCM_FORMAT_S24_LE ||
-                 format_ == SND_PCM_FORMAT_S32_LE) {
-        audio_->playBuffer(reinterpret_cast<int32_t *>(buffer.data()),
-                           framesToRead, sampleRate_, format_, channels_);
+      
+      // Check how much data ALSA can accept
+      snd_pcm_sframes_t avail = snd_pcm_avail(audio_->getHandle());
+      if (avail < 0) {
+        spdlog::warn("Cannot get available space: {}", snd_strerror(avail));
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        continue;
       }
-
-      framesLeft -= framesToRead;
-      totalFramesPlayed += framesToRead;
-
-      // Progress logging every 10%
-      if (totalFrames_ > 0 && totalFrames_ / 10 > 0 &&
-          totalFramesPlayed % (totalFrames_ / 10) == 0) {
-        double progress =
-            (static_cast<double>(totalFramesPlayed) / totalFrames_) * 100.0;
-        spdlog::info("Playback progress: {:.1f}%", progress);
+      
+      // Only write data if ALSA has space for at least one chunk
+      if (avail >= static_cast<snd_pcm_sframes_t>(chunkSize)) {
+        size_t framesToRead = std::min(chunkSize, framesLeft);
+        size_t bytesToRead = framesToRead * bytesPerSample_ * channels_;
+        
+        // Copy data from pre-loaded buffer
+        if (bufferOffset + bytesToRead <= fullBuffer.size()) {
+          std::memcpy(buffer.data(), fullBuffer.data() + bufferOffset, bytesToRead);
+          bufferOffset += bytesToRead;
+        } else {
+          // Fill remaining buffer with silence
+          std::memset(buffer.data(), 0, bytesToRead);
+        }
+        
+        // Play chunk based on format
+        if (format_ == SND_PCM_FORMAT_S8) {
+          audio_->playBuffer(reinterpret_cast<int8_t *>(buffer.data()),
+                            framesToRead, sampleRate_, format_, channels_);
+        } else if (format_ == SND_PCM_FORMAT_S16_LE) {
+          audio_->playBuffer(reinterpret_cast<int16_t *>(buffer.data()),
+                            framesToRead, sampleRate_, format_, channels_);
+        } else if (format_ == SND_PCM_FORMAT_S24_LE ||
+                   format_ == SND_PCM_FORMAT_S32_LE) {
+          audio_->playBuffer(reinterpret_cast<int32_t *>(buffer.data()),
+                            framesToRead, sampleRate_, format_, channels_);
+        }
+        
+        framesLeft -= framesToRead;
+        totalFramesPlayed += framesToRead;
+        
+        // Log progress every 10%
+        if (totalFramesPlayed % (totalFrames_ / 10) < framesToRead && totalFramesPlayed > 0) {
+          double progress = (static_cast<double>(totalFramesPlayed) / totalFrames_) * 100.0;
+          spdlog::info("Playback progress: {:.1f}%", progress);
+        }
+      } else {
+        // ALSA buffer is full, wait a bit
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
     }
 
@@ -203,6 +246,7 @@ void WavPlayer::play(size_t chunkSize) {
     } else {
       spdlog::info("Playback completed successfully");
     }
+
   } catch (const std::exception &e) {
     spdlog::error("Playback failed: {}", e.what());
     throw std::runtime_error("Playback failed: " + std::string(e.what()));

@@ -128,7 +128,6 @@ int main(int argc, char **argv) {
     // Start playback
     gPlayer->play(chunkSize);
 
-    spdlog::info("Playback completed successfully");
     return 0;
   } catch (const po::error &ex) {
     std::cerr << "Command line error: " << ex.what() << std::endl;

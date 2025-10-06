@@ -1,0 +1,315 @@
+int bkk_audio_t::play_buf22222_resampler111(const state_args_t& sta)
+{
+    int ret = -1;
+    int pcm, bytes_per_sec = 0;
+    snd_pcm_uframes_t frames_per_period;
+    unsigned int tmp, period_time, channels;
+    int samplerate, seconds;
+    char *buff;
+    int buff_size, loops, bits, min_buff_size, bytes_per_period;
+    const int periods_per_buf = 2, min_periods_per_buf = 2;
+    snd_pcm_format_t pcm_format = SND_PCM_FORMAT_S16_LE;
+    int resample = 0;
+    string serr;
+    snd_pcm_sframes_t sframes;
+    vec_uchar_t vdata_resampled;
+    const int pcorr_coef_sz = 128, resampl_data_pack_sz = 512;
+    int64_t pcorr_coef[pcorr_coef_sz] = {};
+    int corr_coef_ind = 0, new_frames_count, in_data_sz, nresampled_pack_id = 0;
+    int64_t SummCorCoeff = 0;
+    snd_pcm_uframes_t buf_size;
+
+    do
+    {
+        ret = -1;
+
+        // Initialize correlation coefficients buffer
+        memset(pcorr_coef, 0, pcorr_coef_sz * sizeof(*pcorr_coef));
+
+        // Setup PCM handle and audio parameters
+        if(new_play_buf_setup_handle(samplerate, bits, pcm_format, resample, channels, 
+                                    period_time, bytes_per_period, bytes_per_sec, 
+                                    frames_per_period, buf_size, serr) != 0)
+        {
+            break;
+        }
+
+        // Audio trimming on start - reason unknown
+        std::this_thread::sleep_for(std::chrono::milliseconds(800));
+
+        // Validate frames_per_period is set correctly
+        assert(frames_per_period == 256);
+
+        if(serr.size() > 0)
+        {
+            glogtr().logo(this, "", "handle setup: [%s]", serr.c_str());
+            serr.clear();
+        }
+
+        // Calculate buffer sizes
+        bytes_per_period = frames_per_period * channels * (bits / 8);
+        buff_size = bytes_per_period * periods_per_buf;
+        min_buff_size = bytes_per_period * min_periods_per_buf;
+
+        uint64_t t1 = bkk_steady_time_now_ms();
+        seconds = -1;
+        int idiff = 1, incomde_data_sz = 0, nzeros = 0, ntot = 0, use_resample = 0;
+
+        // Get playback arguments under lock
+        {
+            std::lock_guard<std::mutex> lg(m_play_buf_args);
+            seconds = m_play_buf_args.seconds;
+            incomde_data_sz = m_play_buf_args.vbuf.size();
+            use_resample = m_play_buf_args.resample;
+        }
+
+        // Initialize timers for error handling and state printing
+        bkk_timer_t timer_epipe(5000), timer_not_all_frames_are_written(5000), 
+                    timer_print_tot(3000), timer_print_state(500);
+        int itimer_epipe = 0, itimer_not_all_frames_are_written, niter = 0;
+        int nwritten = 0, n2write, frames2play, ntot_zero_play = 0;
+        const int min_frames_in_queue = frames_per_period * 32;
+      
+        uint64_t t_state_check = 0;
+
+        // Audio processing buffers
+        float sourceFloatBuff[283];
+        float floatPlayBuff[frames_per_period];
+        short playBuff[frames_per_period];
+        
+        // Resampler buffer size: 32k samples = 2 sec at 8kHz, 1 sec at 16kHz
+        const int resampler_buf_size = 32 * 1024;
+        const size_t ResBufSzShorts = resampler_buf_size / sizeof(int16_t);
+        const size_t HalfResBufSzShorts = ResBufSzShorts / 2;
+
+        timer_print_state.start();
+
+        // Print audio setup parameters
+        glogtr().logo(this, "", "Audio setup: samplerate=%d, bits=%d, pcm_format=%d, resample=%d, channels=%d, period_time=%d, bytes_per_period=%d, bytes_per_sec=%d, frames_per_period=%ld, serr=%s",
+                     samplerate, bits, pcm_format, resample, channels, period_time, 
+                     bytes_per_period, bytes_per_sec, frames_per_period, serr.c_str());
+  
+        // Audio data buffer
+        std::vector<int16_t> vecSnd;
+
+        // Playback enable flag (sufficient audio data available)
+        bool bSndPlay = false;
+
+        // Pre-buffer size (samples, coefficient to be tuned)
+        const size_t Prednas = ResBufSzShorts / 2;
+
+        // Main playback loop
+        while(true)
+        {
+            uint64_t t2 = bkk_steady_time_now_ms(), tdiff = (t2 - t1) / 1000;
+
+            // Stop playback after specified duration
+            if(tdiff >= seconds)
+            {
+                break;
+            }
+
+            // Check playback state periodically
+            if((t2 - t_state_check) > 2000)
+            {
+                std::lock_guard lg(m_state);
+                if(!m_state.eq(sta) || !m_state.is_playing())
+                    break;
+                t_state_check = t2;
+            }
+
+            auto availShorts = vecSnd.size();
+
+            // Fetch new data if needed
+            // Try to get audio for full resampling buffer, not just half
+            // Don't take more than resampling buffer size to avoid moving large arrays
+            // Resampling algorithm needs at least one full buffer to maximize playback speed
+            if(availShorts < ResBufSzShorts)
+            {
+                const auto reqSize = ResBufSzShorts - availShorts;
+
+                {
+                    std::lock_guard lg(m_play_buf_args);
+                    m_play_buf_args.TakeSndData(vecSnd, reqSize);
+                }
+                
+                availShorts = vecSnd.size();
+            }
+
+            if(bSndPlay)
+            {
+                // Playback enabled
+                if(!availShorts)
+                {
+                    // Audio completely finished
+                    bSndPlay = false;
+                    SummCorCoeff = 0;
+                    corr_coef_ind = 0;
+                    memset(pcorr_coef, 0, pcorr_coef_sz * sizeof(*pcorr_coef));
+                    continue;
+                }
+            }
+            else
+            {
+                // Playback disabled
+                if(availShorts < Prednas)
+                {
+                    // Still not enough audio data
+                    continue;    
+                }
+
+                // Start playback
+                bSndPlay = true;
+            }
+
+            // Form resampling buffer
+            form_resampling_buf(HalfResBufSzShorts, availShorts, SummCorCoeff, 
+                               corr_coef_ind, pcorr_coef_sz, pcorr_coef, new_frames_count);
+            
+            new_frames_count = std::min(new_frames_count, (int)availShorts);
+
+            // Convert to float and resample
+            std::transform(vecSnd.begin(), begin(vecSnd) + new_frames_count, 
+                          sourceFloatBuff, [](int16_t x) { return static_cast<float>(x); });
+            
+            farrow_lagrange_v2(sourceFloatBuff, new_frames_count, floatPlayBuff);
+            
+            // Convert back to int16_t with clamping
+            std::transform(floatPlayBuff, floatPlayBuff + 256, playBuff, [](float x) {
+                return static_cast<int16_t>(std::clamp(x, -32768.0f, 32767.0f));
+            });
+            
+            // Remove processed samples from buffer
+            vecSnd.erase(begin(vecSnd), begin(vecSnd) + new_frames_count);
+
+            // PCM playback loop
+            uint64_t t3 = bkk_steady_time_now_ms();
+            int xter = 0, xter2 = 0;
+            int pcm_state, pcm_state2;
+            const int16_t* pbuff = playBuff;
+
+            frames2play = frames_per_period;
+
+            do
+            {
+                ++xter;
+                ntot_zero_play = 0;
+
+                pcm_state = snd_pcm_state(m_audio_pcm_handle.m_pcm_handle);
+                bool b1 = false;
+                if(pcm_state != SND_PCM_STATE_RUNNING)
+                {
+                    b1 = true;
+                    glogtr().logo(this, "io", "Playing state [%d]", pcm_state);
+                    if(pcm_state == SND_PCM_STATE_XRUN)
+                    {
+                        snd_pcm_prepare(m_audio_pcm_handle.m_pcm_handle);
+                        pcm_state = snd_pcm_state(m_audio_pcm_handle.m_pcm_handle);
+                        glogtr().logo(this, "io", "Playing state [%d]", pcm_state);
+
+                        if(pcm_state == SND_PCM_STATE_XRUN && false)
+                        {
+                            snd_pcm_close(m_audio_pcm_handle.m_pcm_handle);
+                            m_audio_pcm_handle.m_pcm_handle = nullptr;
+
+                            if(play_buf_open_handle(samplerate, bits, pcm_format, resample, channels) != 0)
+                            {
+                                glogtr().logo(this, "", "ERROR reinit handle. Can't continue");
+                                break;
+                            }
+                            pcm_state = snd_pcm_state(m_audio_pcm_handle.m_pcm_handle);
+                            glogtr().logo(this, "io", "Playing state after handle reopen [%d]", pcm_state);
+                        }
+                    }
+                }
+                
+                sframes = snd_pcm_writei(m_audio_pcm_handle.m_pcm_handle, pbuff, frames2play);
+
+                if(b1)
+                {
+                    pcm_state = snd_pcm_state(m_audio_pcm_handle.m_pcm_handle);
+                }
+
+                // Handle ALSA write errors
+                if(sframes < 0)
+                {
+                    if (sframes == -EPIPE)
+                    {
+                        if(timer_epipe.reset_if_ready() || itimer_epipe == 0)
+                        {
+                            pcm_state2 = snd_pcm_state(m_audio_pcm_handle.m_pcm_handle);
+                            glogtr().logo(this, "", "ERROR XRUN EPIPE. Can't write to PCM device: %s, got [%d], pcm_state [%d -> %d]",
+                                         snd_strerror(sframes), itimer_epipe, pcm_state, pcm_state2);
+                            timer_epipe.start();
+                        }
+
+                        bool budp = false;
+                        if(budp)
+                        {
+                            snd_pcm_prepare(m_audio_pcm_handle.m_pcm_handle);
+                        }
+                        else
+                        {
+                            snd_pcm_prepare(m_audio_pcm_handle.m_pcm_handle);
+                            glogtr().logo(this, "", "ERROR EPIPE handle. while end");
+                        }
+                    }
+                    else if(sframes == -EAGAIN)
+                    {
+                        glogtr().logo(this, "", "EAGAIN error");
+                        while(sframes == -EAGAIN)
+                        {
+                            snd_pcm_prepare(m_audio_pcm_handle.m_pcm_handle);
+                            sframes = snd_pcm_writei(m_audio_pcm_handle.m_pcm_handle, buff, frames2play);
+                        }
+                    }
+                    else if(sframes == -EBADFD)
+                    {
+                        snd_pcm_recover(m_audio_pcm_handle.m_pcm_handle, sframes, 1);
+                        xter2 = xter;
+                    }
+                    else
+                    {
+                        glogtr().logo(this, "", "ERROR. [%d] Can't write to PCM device: %s", sframes, snd_strerror(sframes));
+                        snd_pcm_recover(m_audio_pcm_handle.m_pcm_handle, sframes, 1);
+                    }
+                    break;
+                }
+                else if(sframes < frames2play)
+                {
+                    // Partial write - wait for completion
+                    while(snd_pcm_state(m_audio_pcm_handle.m_pcm_handle) == SND_PCM_STATE_RUNNING)
+                    {
+                        if(timer_not_all_frames_are_written.reset_if_ready() || itimer_not_all_frames_are_written == 0)
+                        {
+                            glogtr().logo(this, "", "ERROR. Not all frames (%d != %d) are written to PCM device: %s, got [%d]", 
+                                         sframes, frames_per_period, snd_strerror(sframes), itimer_not_all_frames_are_written);
+                            ++itimer_not_all_frames_are_written;
+                            timer_not_all_frames_are_written.start();
+                        }
+                    }
+
+                    glogtr().logo(this, "", "ERROR. pcm (%d) != frames2play (%d), state: %d", 
+                                 sframes, frames2play, snd_pcm_state(m_audio_pcm_handle.m_pcm_handle));
+                    pbuff += sframes;
+                    frames2play -= sframes;
+                }
+                else
+                    break;
+            } while(true);
+        }
+
+        ret = 0;
+    } while(false);
+
+    glogtr().logo(this, "", "Playing resampler111 end [%s]", serr.c_str());
+
+    // Cleanup PCM handle
+    if(m_audio_pcm_handle.m_pcm_handle != nullptr)
+    {
+        snd_pcm_close(m_audio_pcm_handle.m_pcm_handle);
+        m_audio_pcm_handle.m_pcm_handle = nullptr;
+    }
+
+    return ret;
+}

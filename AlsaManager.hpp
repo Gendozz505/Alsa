@@ -27,6 +27,12 @@ public:
 
   // Check if device is available
   bool isDeviceAvailable() const { return handle_ != nullptr; }
+  
+  // Drain the ALSA buffer to ensure all audio is played
+  void drain();
+  
+  // Get ALSA handle for direct access
+  snd_pcm_t* getHandle() const { return handle_; }
 
 private:
   snd_pcm_t *handle_;
